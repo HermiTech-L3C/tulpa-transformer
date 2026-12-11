@@ -1,0 +1,34 @@
+# Tokenizers. Anything with encode(text) -> [ids], decode(ids) -> text and vocab_size() works
+# with the models and the sampler; CharTokenizer is the one the examples use.
+
+interface Tokenizer {
+    fn encode(self, text)
+    fn decode(self, ids)
+    fn vocab_size(self)
+}
+
+struct CharTokenizer impl Tokenizer {
+    chars: list = []
+    index: dict = {}
+    unknown: int = 0
+
+    # The vocabulary from a training text: its distinct characters, sorted.
+    fn fit(text) {
+        let seen = {}
+        for c in text.chars() { seen[c] = true }
+        let cs = seen.keys().sorted()
+        CharTokenizer.from_chars(cs)
+    }
+    fn from_chars(cs) {
+        let t = CharTokenizer(chars: cs)
+        for i, c in enumerate(cs) { t.index[c] = i }
+        t
+    }
+    fn encode(self, text) {
+        text.chars().map(|c| { let i = self.index.get(c); if i == nil { self.unknown } else { i } })
+    }
+    fn decode(self, ids) { ids.map(|i| self.chars[i]).join("") }
+    fn vocab_size(self) { len(self.chars) }
+    fn to_json(self) { {"type": "char", "chars": self.chars} }
+    fn from_json(d) { CharTokenizer.from_chars(d.chars) }
+}

@@ -1,0 +1,52 @@
+# A tiny character-level language model that trains on a laptop CPU in about a minute.
+#
+#   tulpa run examples/char_lm.rav            # 600 steps
+#   tulpa run examples/char_lm.rav 2000       # longer
+#
+# Two of Shakespeare's sonnets (public domain) are the corpus. Decoder-only transformer with
+# learned positions, AdamW with warmup + cosine decay and gradient clipping, a checkpoint at the
+# end, then sampling with temperature, top-k and top-p using the KV cache.
+
+import "../main" as tf     # in your project: import "tulpa-transformer" as tf
+
+let steps = if len(ARGS) > 0 { int(ARGS[0]) } else { 600 }
+let text = read_file("data/sonnets.txt")
+nn::seed(42)
+
+let tok = tf.CharTokenizer.fit(text)
+let data = tok.encode(text)
+let split = len(data) * 9 / 10
+let train = data.slice(0, split)
+let valid = data.slice(split, len(data))
+let block = 32
+
+let model = tf.DecoderLM(vocab: tok.vocab_size(), dim: 48, heads: 4, layers: 2, max_len: 160, positions: "learned")
+let opt = tf.AdamW(model.params(), lr: 3.0e-3, weight_decay: 0.01, clip: 1.0)
+print(f"{len(text)} characters, vocabulary {tok.vocab_size()}, {model.n_params()} parameters")
+
+let t0 = millis()
+for step in 0..steps {
+    let lr = tf.warmup_cosine_lr(step, 3.0e-3, 30, steps, 0.1)
+    let loss = tf.train_step(model, opt, tf.batches(train, block, 8), lr)
+    if step % 100 == 0 or step == steps - 1 {
+        let v = tf.evaluate(model, valid, block, 4)
+        print(f"step {step:>5}  train {loss:.3f}  valid {v:.3f}  lr {lr:.5f}  |g| {opt.last_grad_norm:.2f}  {(millis() - t0) / 1000.0:.1f}s")
+    }
+}
+
+tf.save_checkpoint("out/char_lm", model, opt, steps, {"chars": tok.chars})
+print("checkpoint: out/char_lm (model.safetensors, optimizer.safetensors, state.json)")
+
+let prompt = tok.encode("Love ")
+print("\n-- greedy --")
+print(tok.decode(tf.generate(model, prompt, max_new: 120, greedy: true)))
+print("\n-- temperature 0.8, top-k 8 --")
+print(tok.decode(tf.generate(model, prompt, max_new: 120, temperature: 0.8, top_k: 8)))
+print("\n-- top-p 0.9 --")
+print(tok.decode(tf.generate(model, prompt, max_new: 120, temperature: 1.0, top_p: 0.9)))
+
+let a = millis()
+tf.generate(model, prompt, max_new: 50, greedy: true, use_cache: true)
+let b = millis()
+tf.generate(model, prompt, max_new: 50, greedy: true, use_cache: false)
+print(f"\n50 tokens: {b - a} ms with the KV cache, {millis() - b} ms without")

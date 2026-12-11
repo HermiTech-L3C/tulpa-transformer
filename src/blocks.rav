@@ -1,0 +1,261 @@
+# Residual blocks and stacks (pre-norm: x + f(norm(x))).
+
+from "layers" import Linear, Embedding, LayerNorm, RMSNorm, FeedForward, MultiHeadAttention, SinusoidalPE, LearnedPE, new_cache
+from "ops" import causal_mask, combine, has, none
+
+fn _norm(kind, dim) {
+    match kind {
+        "layernorm" => LayerNorm(dim),
+        "rmsnorm" => RMSNorm(dim),
+        _ => error(f"norm must be layernorm or rmsnorm; got {kind}"),
+    }
+}
+
+fn _named(d, obj, prefix) { d.update(obj.named(prefix)); d }
+
+# Encoder block: self-attention (no causal mask) + feed-forward.
+struct EncoderBlock {
+    dim: int
+    heads: int
+    hidden: int
+    norm: str = "layernorm"
+    activation: str = "gelu"
+    rope: bool = false
+    n1: any = nil
+    attn: any = nil
+    n2: any = nil
+    ff: any = nil
+    fn init(self) {
+        self.n1 = _norm(self.norm, self.dim)
+        self.attn = MultiHeadAttention(self.dim, self.heads, rope: self.rope)
+        self.n2 = _norm(self.norm, self.dim)
+        self.ff = FeedForward(self.dim, self.hidden, activation: self.activation)
+    }
+    fn forward(self, x, mask = nil) {
+        let h = x + self.attn.forward(self.n1.forward(x), mask: mask)
+        h + self.ff.forward(self.n2.forward(h))
+    }
+    fn params(self) { self.n1.params() + self.attn.params() + self.n2.params() + self.ff.params() }
+    fn named(self, p) {
+        let d = {}
+        _named(d, self.n1, f"{p}.norm1"); _named(d, self.attn, f"{p}.attn")
+        _named(d, self.n2, f"{p}.norm2"); _named(d, self.ff, f"{p}.ff")
+    }
+}
+
+# Decoder block: causal self-attention, optional cross-attention to an encoder's output, feed-forward.
+struct DecoderBlock {
+    dim: int
+    heads: int
+    hidden: int
+    cross: bool = true
+    norm: str = "layernorm"
+    activation: str = "gelu"
+    rope: bool = false
+    max_len: int = 2048
+    n1: any = nil
+    self_attn: any = nil
+    nx: any = nil
+    cross_attn: any = nil
+    n2: any = nil
+    ff: any = nil
+    fn init(self) {
+        self.n1 = _norm(self.norm, self.dim)
+        self.self_attn = MultiHeadAttention(self.dim, self.heads, rope: self.rope, max_len: self.max_len)
+        if self.cross {
+            self.nx = _norm(self.norm, self.dim)
+            self.cross_attn = MultiHeadAttention(self.dim, self.heads)
+        }
+        self.n2 = _norm(self.norm, self.dim)
+        self.ff = FeedForward(self.dim, self.hidden, activation: self.activation)
+    }
+    # cache: {"self": {...}, "cross": {...}} from new_block_cache(), for incremental decoding
+    fn forward(self, x, memory = nil, mask = nil, memory_mask = nil, cache = nil, offset = 0) {
+        let sc = if has(cache) { cache["self"] } else { nil }
+        let h = x + self.self_attn.forward(self.n1.forward(x), mask: mask, cache: sc, offset: offset)
+        if has(self.cross_attn) {
+            if none(memory) { error("DecoderBlock with cross-attention needs the encoder output (memory)") }
+            let cc = if has(cache) { cache["cross"] } else { nil }
+            h = h + self.cross_attn.forward(self.nx.forward(h), memory: memory, mask: memory_mask, cache: cc)
+        }
+        h + self.ff.forward(self.n2.forward(h))
+    }
+    fn params(self) {
+        let ps = self.n1.params() + self.self_attn.params() + self.n2.params() + self.ff.params()
+        if has(self.cross_attn) { ps = ps + self.nx.params() + self.cross_attn.params() }
+        ps
+    }
+    fn named(self, p) {
+        let d = {}
+        _named(d, self.n1, f"{p}.norm1"); _named(d, self.self_attn, f"{p}.self_attn")
+        if has(self.cross_attn) { _named(d, self.nx, f"{p}.norm_cross"); _named(d, self.cross_attn, f"{p}.cross_attn") }
+        _named(d, self.n2, f"{p}.norm2"); _named(d, self.ff, f"{p}.ff")
+    }
+}
+
+fn new_block_cache() { {"self": new_cache(), "cross": new_cache()} }
+
+fn _pos(kind, dim, max_len) {
+    match kind {
+        "sinusoidal" => SinusoidalPE(dim, max_len: max_len),
+        "learned" => LearnedPE(dim, max_len: max_len),
+        "rope" => nil,
+        "none" => nil,
+        _ => error(f"positions must be sinusoidal, learned, rope or none; got {kind}"),
+    }
+}
+
+# A stack of encoder blocks over embedded tokens.
+struct Encoder {
+    vocab: int
+    dim: int = 64
+    heads: int = 4
+    layers: int = 2
+    hidden: int? = nil
+    max_len: int = 512
+    positions: str = "sinusoidal"
+    norm: str = "layernorm"
+    embed: any = nil
+    pos: any = nil
+    blocks: list = []
+    final: any = nil
+    fn init(self) {
+        let hid = if has(self.hidden) { self.hidden } else { 4 * self.dim }
+        self.embed = Embedding(self.vocab, self.dim)
+        self.pos = _pos(self.positions, self.dim, self.max_len)
+        for i in 0..self.layers {
+            self.blocks.push(EncoderBlock(self.dim, self.heads, hid, norm: self.norm, rope: self.positions == "rope"))
+        }
+        self.final = _norm(self.norm, self.dim)
+    }
+    fn forward(self, ids, mask = nil) {
+        let x = self.embed.forward(ids)
+        if has(self.pos) { x = self.pos.forward(x) }
+        for b in self.blocks { x = b.forward(x, mask: mask) }
+        self.final.forward(x)
+    }
+    fn params(self) {
+        let ps = self.embed.params() + self.final.params()
+        if has(self.pos) { ps = ps + self.pos.params() }
+        for b in self.blocks { ps = ps + b.params() }
+        ps
+    }
+    fn named(self, p = "encoder") {
+        let d = self.embed.named(f"{p}.embed")
+        if has(self.pos) { d.update(self.pos.named(f"{p}.pos")) }
+        for i, b in enumerate(self.blocks) { d.update(b.named(f"{p}.blocks.{i}")) }
+        d.update(self.final.named(f"{p}.norm"))
+        d
+    }
+}
+
+# Decoder-only language model (GPT-style): embeddings, causal blocks, final norm, LM head.
+struct DecoderLM {
+    vocab: int
+    dim: int = 64
+    heads: int = 4
+    layers: int = 2
+    hidden: int? = nil
+    max_len: int = 256
+    positions: str = "learned"
+    norm: str = "layernorm"
+    activation: str = "gelu"
+    tie_embeddings: bool = false
+    embed: any = nil
+    pos: any = nil
+    blocks: list = []
+    final: any = nil
+    head: any = nil
+    fn init(self) {
+        let hid = if has(self.hidden) { self.hidden } else { 4 * self.dim }
+        self.embed = Embedding(self.vocab, self.dim)
+        self.pos = _pos(self.positions, self.dim, self.max_len)
+        for i in 0..self.layers {
+            self.blocks.push(DecoderBlock(self.dim, self.heads, hid, cross: false, norm: self.norm,
+                                          activation: self.activation, rope: self.positions == "rope", max_len: self.max_len))
+        }
+        self.final = _norm(self.norm, self.dim)
+        if not self.tie_embeddings { self.head = Linear(self.dim, self.vocab, bias: false, std: 0.02) }
+    }
+    # Logits (T×V) for a list of token ids. With `caches` (from new_caches()), only the new ids are
+    # processed and keys/values are reused: offset is the number of tokens already in the cache.
+    fn forward(self, ids, caches = nil, offset = 0) {
+        let t = len(ids)
+        if offset + t > self.max_len { error(f"sequence of {offset + t} tokens is longer than max_len {self.max_len}") }
+        let x = self.embed.forward(ids)
+        if has(self.pos) { x = self.pos.forward(x, offset) }
+        let mask = if t > 1 or none(caches) { causal_mask(t, offset + t, offset) } else { nil }
+        for i, b in enumerate(self.blocks) {
+            x = b.forward(x, mask: mask, cache: if has(caches) { caches[i] } else { nil }, offset: offset)
+        }
+        x = self.final.forward(x)
+        if has(self.head) { self.head.forward(x) } else { x.matmul(self.embed.w.t()) }
+    }
+    fn new_caches(self) { self.blocks.map(|b| new_block_cache()) }
+    fn params(self) {
+        let ps = self.embed.params() + self.final.params()
+        if has(self.pos) { ps = ps + self.pos.params() }
+        if has(self.head) { ps = ps + self.head.params() }
+        for b in self.blocks { ps = ps + b.params() }
+        ps
+    }
+    fn named(self, p = "model") {
+        let d = self.embed.named(f"{p}.embed")
+        if has(self.pos) { d.update(self.pos.named(f"{p}.pos")) }
+        for i, b in enumerate(self.blocks) { d.update(b.named(f"{p}.blocks.{i}")) }
+        d.update(self.final.named(f"{p}.norm"))
+        if has(self.head) { d.update(self.head.named(f"{p}.head")) }
+        d
+    }
+    fn n_params(self) { self.params().map(|p| p.numel()).sum() }
+    fn config(self) {
+        {"vocab": self.vocab, "dim": self.dim, "heads": self.heads, "layers": self.layers, "hidden": self.hidden,
+         "max_len": self.max_len, "positions": self.positions, "norm": self.norm, "activation": self.activation,
+         "tie_embeddings": self.tie_embeddings}
+    }
+}
+
+# Encoder-decoder (sequence-to-sequence) model.
+struct Seq2Seq {
+    src_vocab: int
+    tgt_vocab: int
+    dim: int = 64
+    heads: int = 4
+    layers: int = 2
+    max_len: int = 256
+    encoder: any = nil
+    embed: any = nil
+    pos: any = nil
+    blocks: list = []
+    final: any = nil
+    head: any = nil
+    fn init(self) {
+        self.encoder = Encoder(self.src_vocab, dim: self.dim, heads: self.heads, layers: self.layers, max_len: self.max_len)
+        self.embed = Embedding(self.tgt_vocab, self.dim)
+        self.pos = SinusoidalPE(self.dim, max_len: self.max_len)
+        for i in 0..self.layers { self.blocks.push(DecoderBlock(self.dim, self.heads, 4 * self.dim)) }
+        self.final = LayerNorm(self.dim)
+        self.head = Linear(self.dim, self.tgt_vocab, bias: false, std: 0.02)
+    }
+    fn encode(self, src_ids, src_pad = nil) { self.encoder.forward(src_ids, mask: src_pad) }
+    fn decode(self, tgt_ids, memory, memory_mask = nil) {
+        let x = self.pos.forward(self.embed.forward(tgt_ids))
+        let mask = causal_mask(len(tgt_ids))
+        for b in self.blocks { x = b.forward(x, memory: memory, mask: mask, memory_mask: memory_mask) }
+        self.head.forward(self.final.forward(x))
+    }
+    fn forward(self, src_ids, tgt_ids, src_pad = nil) { self.decode(tgt_ids, self.encode(src_ids, src_pad), src_pad) }
+    fn params(self) {
+        let ps = self.encoder.params() + self.embed.params() + self.final.params() + self.head.params()
+        for b in self.blocks { ps = ps + b.params() }
+        ps
+    }
+    fn named(self, p = "seq2seq") {
+        let d = self.encoder.named(f"{p}.encoder")
+        d.update(self.embed.named(f"{p}.decoder.embed"))
+        for i, b in enumerate(self.blocks) { d.update(b.named(f"{p}.decoder.blocks.{i}")) }
+        d.update(self.final.named(f"{p}.decoder.norm"))
+        d.update(self.head.named(f"{p}.head"))
+        d
+    }
+}

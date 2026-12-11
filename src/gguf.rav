@@ -1,0 +1,158 @@
+# GGUF (llama.cpp's model format): reading metadata and F32, F16 and Q8_0 tensors, and writing
+# F32 tensors. Tensors become 2-D nn tensors: GGUF lists dimensions innermost first, so [ne0, ne1]
+# loads as ne1×ne0 (rows × columns), and higher ranks fold into the rows.
+#
+# The whole file is read into memory as a byte list, which suits small models (tens of MB).
+# Quantized types other than Q8_0 (Q4_K and friends) aren't decoded yet.
+
+from "safetensors" import f16_to_float
+
+const MAGIC = [71, 71, 85, 70]     # "GGUF"
+const TYPE_NAMES = {0: "F32", 1: "F16", 2: "Q4_0", 3: "Q4_1", 6: "Q5_0", 7: "Q5_1", 8: "Q8_0", 10: "Q2_K",
+                    11: "Q3_K", 12: "Q4_K", 13: "Q5_K", 14: "Q6_K", 24: "I8", 25: "I16", 26: "I32", 28: "F64", 30: "BF16"}
+
+struct _Reader {
+    b: list
+    pos: int = 0
+    fn take(self, fmt, size) {
+        if self.pos + size > len(self.b) { error("gguf: unexpected end of file") }
+        let v = pack::unpack(fmt, self.b.slice(self.pos, self.pos + size))
+        self.pos += size
+        v[0]
+    }
+    fn u8(self) { self.take("<B", 1) }
+    fn u32(self) { self.take("<I", 4) }
+    fn u64(self) { self.take("<Q", 8) }
+    fn string(self) {
+        let n = self.u64()
+        let s = decode(self.b.slice(self.pos, self.pos + n))
+        self.pos += n
+        s
+    }
+    fn value(self, t) {
+        match t {
+            0 => self.take("<B", 1), 1 => self.take("<b", 1), 2 => self.take("<H", 2), 3 => self.take("<h", 2),
+            4 => self.take("<I", 4), 5 => self.take("<i", 4), 6 => self.take("<f", 4), 7 => self.take("<B", 1) != 0,
+            8 => self.string(),
+            9 => {
+                let et = self.u32()
+                let n = self.u64()
+                let out = []
+                for i in 0..n { out.push(self.value(et)) }
+                out
+            },
+            10 => self.take("<Q", 8), 11 => self.take("<q", 8), 12 => self.take("<d", 8),
+            _ => error(f"gguf: unknown metadata value type {t}"),
+        }
+    }
+}
+
+fn _dequant(t, raw, n) {
+    match t {
+        0 => pack::unpack(f"<{n}f", raw),
+        1 => pack::unpack(f"<{n}H", raw).map(|h| f16_to_float(h)),
+        8 => {
+            let out = []
+            let blocks = n / 32
+            for k in 0..blocks {
+                let o = k * 34
+                let d = f16_to_float(pack::unpack("<H", raw.slice(o, o + 2))[0])
+                for q in pack::unpack("<32b", raw.slice(o + 2, o + 34)) { out.push(d * float(q)) }
+            }
+            out
+        },
+        _ => error(f"gguf: tensor type {TYPE_NAMES.get(t, str(t))} isn't supported yet (F32, F16, Q8_0)"),
+    }
+}
+
+fn _bytes_for(t, n) {
+    match t { 0 => n * 4, 1 => n * 2, 8 => n / 32 * 34, _ => -1 }
+}
+
+# {version, metadata: {key: value}, tensors: {name: tensor}, info: {name: {type, dims}}}
+# `names` (optional) limits which tensors are decoded.
+fn read(path, names = nil) {
+    let r = _Reader(b: read_bytes(path))
+    if r.b.slice(0, 4) != MAGIC { error(f"{path} isn't a GGUF file") }
+    r.pos = 4
+    let version = r.u32()
+    if version < 2 { error(f"gguf: version {version} isn't supported (2 or 3)") }
+    let nt = r.u64()
+    let nkv = r.u64()
+    let meta = {}
+    for i in 0..nkv {
+        let k = r.string()
+        meta[k] = r.value(r.u32())
+    }
+    let infos = []
+    for i in 0..nt {
+        let name = r.string()
+        let nd = r.u32()
+        let dims = []
+        for j in 0..nd { dims.push(r.u64()) }
+        infos.push({"name": name, "dims": dims, "type": r.u32(), "offset": r.u64()})
+    }
+    let align = meta.get("general.alignment", 32)
+    let start = (r.pos + align - 1) / align * align
+    let tensors = {}
+    let info = {}
+    for ti in infos {
+        let n = 1
+        for d in ti.dims { n *= d }
+        info[ti.name] = {"type": TYPE_NAMES.get(ti.type, str(ti.type)), "dims": ti.dims}
+        if names != nil and not (ti.name in names) { continue }
+        let size = _bytes_for(ti.type, n)
+        if size < 0 { info[ti.name]["skipped"] = true; continue }
+        let a = start + ti.offset
+        let flat = _dequant(ti.type, r.b.slice(a, a + size), n)
+        let cols = if len(ti.dims) > 0 { ti.dims[0] } else { 1 }
+        let rows = n / cols
+        let out = []
+        for i in 0..rows { out.push(flat.slice(i * cols, (i + 1) * cols)) }
+        tensors[ti.name] = nn::tensor(out)
+    }
+    {"version": version, "metadata": meta, "tensors": tensors, "info": info}
+}
+
+fn _str(s) { let b = s.bytes(); pack::pack("<Q", len(b)) + b }
+
+fn _kv(k, v) {
+    let out = _str(k)
+    match type(v) {
+        "str" => out + pack::pack("<I", 8) + _str(v),
+        "int" => out + pack::pack("<I", 11) + pack::pack("<q", v),
+        "float" => out + pack::pack("<I", 12) + pack::pack("<d", v),
+        "bool" => out + pack::pack("<I", 7) + pack::pack("<B", if v { 1 } else { 0 }),
+        _ => error(f"gguf.write: metadata {k} must be a string, int, float or bool"),
+    }
+}
+
+# Writes name -> tensor as F32 (GGUF v3), with string/int/float/bool metadata.
+fn write(path, tensors, meta = nil) {
+    let align = 32
+    let m = if meta == nil { {} } else { meta }
+    let names = tensors.keys().sorted()
+    let out = MAGIC.copy()
+    out.extend(pack::pack("<I", 3))
+    out.extend(pack::pack("<Q", len(names)))
+    out.extend(pack::pack("<Q", len(m)))
+    for k, v in m { out.extend(_kv(k, v)) }
+    let off = 0
+    let blobs = []
+    for name in names {
+        let s = tensors[name].shape()
+        out.extend(_str(name))
+        out.extend(pack::pack("<I", 2))
+        out.extend(pack::pack("<QQ", s[1], s[0]))
+        out.extend(pack::pack("<I", 0))
+        out.extend(pack::pack("<Q", off))
+        let b = pack::f32s(tensors[name].flatten())
+        while len(b) % align != 0 { b.push(0) }
+        blobs.push(b)
+        off += len(b)
+    }
+    while len(out) % align != 0 { out.push(0) }
+    for b in blobs { out.extend(b) }
+    write_bytes(path, out)
+    path
+}

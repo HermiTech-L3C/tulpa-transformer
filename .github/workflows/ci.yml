@@ -1,0 +1,15 @@
+name: ci
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with: { repository: LoQiseaking69/Tulpa, path: _tulpa }
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release --manifest-path _tulpa/Cargo.toml && echo "$PWD/_tulpa/target/release" >> $GITHUB_PATH
+      - run: tulpa test tests/*_test.rav
+      - run: tulpa pkg scan .
+      - run: tulpa run examples/char_lm.rav 50
+      - run: pip install numpy && python tools/reference.py && echo "reference values regenerate"

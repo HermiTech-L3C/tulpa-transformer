@@ -1,0 +1,119 @@
+# safetensors (https://github.com/huggingface/safetensors): an 8-byte little-endian header
+# length, a JSON header {name: {dtype, shape, data_offsets}, "__metadata__": {...}}, then the data.
+#
+#   save("model.safetensors", model.named(), {"format": "tulpa"})
+#   let ts = load("model.safetensors")          # name -> nn tensor
+#
+# Writes F32. Reads F32, F64, F16 and BF16. Tensors are 2-D in Tulpa: a 1-D tensor [n] loads as
+# 1×n and a tensor with more dimensions as (product of the leading dims)×(last dim); the original
+# shape is kept in `shapes(path)`.
+
+from "ops" import has
+
+fn _shape2(shape) {
+    if len(shape) == 0 { return [1, 1] }
+    if len(shape) == 1 { return [1, shape[0]] }
+    let rows = 1
+    for i in 0..len(shape) - 1 { rows *= shape[i] }
+    [rows, shape[len(shape) - 1]]
+}
+
+# Half-precision bits to float.
+fn f16_to_float(h) {
+    let sign = if (h >> 15) & 1 == 1 { -1.0 } else { 1.0 }
+    let e = (h >> 10) & 31
+    let m = h & 1023
+    if e == 0 { return sign * float(m) * pow(2.0, -24) }
+    if e == 31 { return if m == 0 { sign * 1.0e308 * 10.0 } else { 0.0 } }     # inf; NaN reads as 0
+    sign * (1.0 + float(m) / 1024.0) * pow(2.0, e - 15)
+}
+
+fn _decode(dtype, raw, n) {
+    match dtype {
+        "F32" => pack::unpack(f"<{n}f", raw),
+        "F64" => pack::unpack(f"<{n}d", raw),
+        "F16" => pack::unpack(f"<{n}H", raw).map(|h| f16_to_float(h)),
+        "BF16" => pack::unpack(f"<{n}H", raw).map(|h| pack::unpack("<f", pack::pack("<I", h << 16))[0]),
+        _ => error(f"safetensors: dtype {dtype} isn't supported (F32, F64, F16, BF16)"),
+    }
+}
+
+fn _rows(flat, r, c) {
+    let out = []
+    for i in 0..r { out.push(flat.slice(i * c, (i + 1) * c)) }
+    out
+}
+
+# Header and data offset of a safetensors byte list.
+fn _header(b) {
+    if len(b) < 8 { error("safetensors: file is too short") }
+    let n = pack::unpack("<Q", b.slice(0, 8))[0]
+    if n <= 0 or 8 + n > len(b) { error("safetensors: bad header length") }
+    [json::decode(decode(b.slice(8, 8 + n))), 8 + n]
+}
+
+fn load(path) {
+    let b = read_bytes(path)
+    let hd = _header(b)
+    let header = hd[0]
+    let base = hd[1]
+    let out = {}
+    for name in header.keys().sorted() {
+        if name == "__metadata__" { continue }
+        let info = header[name]
+        let off = info.data_offsets
+        let shape = _shape2(info.shape)
+        let n = shape[0] * shape[1]
+        let flat = _decode(info.dtype, b.slice(base + off[0], base + off[1]), n)
+        if len(flat) != n { error(f"safetensors: {name} has {len(flat)} values, shape {info.shape} needs {n}") }
+        out[name] = nn::tensor(_rows(flat, shape[0], shape[1]))
+    }
+    out
+}
+
+fn metadata(path) { _header(read_bytes(path))[0].get("__metadata__", {}) }
+
+fn shapes(path) {
+    let h = _header(read_bytes(path))[0]
+    let out = {}
+    for k in h.keys() { if k != "__metadata__" { out[k] = h[k].shape } }
+    out
+}
+
+# Writes name -> tensor as F32. `meta` values must be strings (safetensors' rule).
+fn save(path, tensors, meta = nil) {
+    let header = {}
+    let data = []
+    let off = 0
+    for name in tensors.keys().sorted() {
+        let t = tensors[name]
+        let s = t.shape()
+        let bytes = pack::f32s(t.flatten())
+        header[name] = {"dtype": "F32", "shape": s, "data_offsets": [off, off + len(bytes)]}
+        data.extend(bytes)
+        off += len(bytes)
+    }
+    if has(meta) {
+        let m = {}
+        for k, v in meta { m[k] = str(v) }
+        header["__metadata__"] = m
+    }
+    let hb = json::encode(header).bytes()
+    while len(hb) % 8 != 0 { hb.push(32) }
+    write_bytes(path, pack::pack("<Q", len(hb)) + hb + data)
+    path
+}
+
+# Copies values into a model's parameters by name (strict: every parameter must be present
+# with the same shape, unless strict is false).
+fn load_into(named, tensors, strict = true) {
+    let missing = []
+    for name, p in named {
+        let t = tensors.get(name)
+        if type(t) == "nil" { missing.push(name); continue }
+        if t.shape() != p.shape() { error(f"{name}: checkpoint shape {t.shape()} != model shape {p.shape()}") }
+        p.assign(t)
+    }
+    if strict and len(missing) > 0 { error(f"missing from checkpoint: {missing.join(', ')}") }
+    missing
+}

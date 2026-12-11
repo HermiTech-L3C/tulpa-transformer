@@ -1,0 +1,71 @@
+# Text generation: greedy, temperature, top-k and top-p (nucleus) sampling, with a KV cache.
+
+fn _softmax_list(xs) {
+    let m = xs.max()
+    let e = xs.map(|x| exp(x - m))
+    let s = e.sum()
+    e.map(|x| x / s)
+}
+
+# Picks the next token id from one row of logits.
+#   temperature 0 (or greedy: true) takes the argmax; top_k keeps the k best; top_p keeps the
+#   smallest set whose probability reaches p. Uses nn's seeded RNG (nn::seed) for reproducibility.
+fn pick(logits, temperature = 1.0, top_k = 0, top_p = 1.0, greedy = false) {
+    let xs = logits
+    if greedy or temperature <= 0 {
+        let best = 0
+        for i, x in enumerate(xs) { if x > xs[best] { best = i } }
+        return best
+    }
+    let scaled = xs.map(|x| x / temperature)
+    let order = []
+    for i in 0..len(scaled) { order.push(i) }
+    order = order.sorted(|i| -scaled[i])
+    let keep = len(order)
+    if top_k > 0 { keep = min(keep, top_k) }
+    let kept = order.slice(0, keep)
+    let probs = _softmax_list(kept.map(|i| scaled[i]))
+    if top_p < 1.0 {
+        let acc = 0.0
+        let n = 0
+        for p in probs { acc += p; n += 1; if acc >= top_p { break } }
+        kept = kept.slice(0, n)
+        probs = _softmax_list(kept.map(|i| scaled[i]))
+    }
+    let r = nn::uniform()
+    let acc = 0.0
+    for j, p in enumerate(probs) {
+        acc += p
+        if r < acc { return kept[j] }
+    }
+    kept[len(kept) - 1]
+}
+
+# Generates up to `max_new` tokens after `prompt` (a list of ids) with a DecoderLM.
+# use_cache: true reuses keys/values (each step processes one token); false recomputes the whole
+# window (slower; for checking). stop: an id that ends generation.
+fn generate(model, prompt, max_new = 50, temperature = 1.0, top_k = 0, top_p = 1.0, greedy = false,
+            use_cache = true, stop = nil) {
+    let ids = prompt.copy()
+    if len(ids) == 0 { error("generate: the prompt needs at least one token") }
+    let caches = if use_cache { model.new_caches() } else { nil }
+    let logits = if use_cache { model.forward(ids, caches, 0) } else { nil }
+    let offset = len(ids)
+    for step in 0..max_new {
+        if not use_cache {
+            let window = if len(ids) > model.max_len { ids.slice(len(ids) - model.max_len, len(ids)) } else { ids }
+            logits = model.forward(window)
+        } elif offset >= model.max_len {
+            break
+        }
+        let rows = logits.tolist()
+        let next = pick(rows[len(rows) - 1], temperature, top_k, top_p, greedy)
+        ids.push(next)
+        if stop != nil and next == stop { break }
+        if use_cache {
+            logits = model.forward([next], caches, offset)
+            offset += 1
+        }
+    }
+    ids
+}

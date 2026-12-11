@@ -1,0 +1,97 @@
+# Tensor helpers on top of nn:: (2-D float64 tensors with reverse-mode autodiff).
+# Shapes are [rows, cols]; a sequence of T vectors of width D is a T×D tensor.
+
+const NEG_INF = -1.0e9
+
+# Tensors overload ==, so compare them with nil through these.
+fn has(x) { type(x) != "nil" }
+fn none(x) { type(x) == "nil" }
+
+# Row-wise maximum as a T×1 constant (no gradient). Subtracting it doesn't change a softmax.
+fn row_max(x) {
+    let rows = x.tolist()
+    nn::tensor(rows.map(|r| [r.max()]))
+}
+
+# Softmax over each row. `mask` (optional) is added first: 0 keeps, NEG_INF removes.
+fn softmax(x, mask = nil) {
+    let z = if has(mask) { x + mask } else { x }
+    let e = (z - row_max(z)).exp()
+    e / e.sum(1)
+}
+
+fn log_softmax(x) {
+    let z = x - row_max(x)
+    z - z.exp().sum(1).log()
+}
+
+# T×V one-hot rows for integer ids.
+fn one_hot(ids, vocab) {
+    let rows = []
+    for id in ids {
+        if id < 0 or id >= vocab { error(f"token id {id} is outside the vocabulary (0..{vocab - 1})") }
+        let r = [0.0; vocab]
+        r[id] = 1.0
+        rows.push(r)
+    }
+    nn::tensor(rows)
+}
+
+# Mean cross-entropy of T×V logits against T target ids. Targets equal to `ignore` are skipped.
+fn cross_entropy(logits, targets, ignore = -1) {
+    let v = logits.shape()[1]
+    let rows = []
+    let n = 0
+    for t in targets {
+        let r = [0.0; v]
+        if t != ignore { r[t] = 1.0; n += 1 }
+        rows.push(r)
+    }
+    if n == 0 { error("cross_entropy: every target is ignored") }
+    let picked = (log_softmax(logits) * nn::tensor(rows)).sum()
+    picked.scale(-1.0 / n)
+}
+
+# GELU, tanh approximation (as in GPT-2).
+fn gelu(x) {
+    let inner = (x + x.pow(3).scale(0.044715)).scale(0.7978845608028654)
+    (x * (inner.tanh() + 1.0)).scale(0.5)
+}
+
+fn silu(x) { x * x.sigmoid() }
+
+# Additive T×S mask: query i (at absolute position offset + i) may attend to keys 0..offset + i.
+fn causal_mask(t, s = nil, offset = nil) {
+    if s == nil { s = t }
+    if offset == nil { offset = s - t }
+    let rows = []
+    for i in 0..t {
+        let r = []
+        for j in 0..s { r.push(if j <= i + offset { 0.0 } else { NEG_INF }) }
+        rows.push(r)
+    }
+    nn::tensor(rows)
+}
+
+# Additive 1×S mask from a list of booleans (true = padding, never attended to).
+fn padding_mask(is_pad) {
+    nn::tensor([is_pad.map(|p| if p { NEG_INF } else { 0.0 })])
+}
+
+# Combines additive masks (either may be nil).
+fn combine(a, b) {
+    if none(a) { return b }
+    if none(b) { return a }
+    a + b
+}
+
+# Deterministic tensors (tests, reproducible examples): w[i][j] = scale · sin(seed + 7i + 3j).
+fn det(rows, cols, seed = 0.0, scale = 0.1) {
+    let out = []
+    for i in 0..rows {
+        let r = []
+        for j in 0..cols { r.push(scale * sin(seed + 7.0 * i + 3.0 * j)) }
+        out.push(r)
+    }
+    nn::tensor(out)
+}

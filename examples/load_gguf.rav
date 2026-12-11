@@ -1,0 +1,18 @@
+# Lists the metadata and tensors in a GGUF file and loads the F32/F16/Q8_0 ones.
+#   tulpa run examples/load_gguf.rav model.gguf
+
+import "../main" as tf     # in your project: import "tulpa-transformer" as tf
+
+if len(ARGS) == 0 { print("usage: tulpa run load_gguf.rav FILE.gguf"); exit(2) }
+let g = tf.gguf.read(ARGS[0])
+print(f"GGUF v{g.version}")
+for k in g.metadata.keys().sorted() {
+    let v = g.metadata[k]
+    let s = if type(v) == "list" { f"[{len(v)} items]" } else { str(v) }
+    print(f"  {k} = {s}")
+}
+for name in g.info.keys().sorted() {
+    let i = g.info[name]
+    let loaded = if name in g.tensors { g.tensors[name].shape() } else { "not decoded" }
+    print(f"  {name}  {i.type}  dims {i.dims}  -> {loaded}")
+}

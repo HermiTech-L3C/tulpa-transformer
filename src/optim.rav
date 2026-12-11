@@ -1,0 +1,129 @@
+# Optimizers, gradient clipping and learning-rate schedules.
+#
+# AdamW decouples weight decay from the gradient (Loshchilov & Hutter): p ← p − lr·(m̂/(√v̂+ε) + λ·p).
+# Both optimizers work on any list of parameter tensors (model.params()).
+
+fn _zeros_like(p) { let s = p.shape(); nn::zeros(s[0], s[1]) }
+
+# Global L2 norm of the gradients.
+fn grad_norm(params) {
+    let total = 0.0
+    for p in params { let g = p.grad(); total += g.square().sum().item() }
+    sqrt(total)
+}
+
+# Scale factor that brings the global gradient norm down to max_norm (1.0 when already below).
+fn clip_scale(params, max_norm) {
+    if max_norm == nil { return 1.0 }
+    let n = grad_norm(params)
+    if n > max_norm and n > 0 { max_norm / n } else { 1.0 }
+}
+
+fn zero_grad(params) { for p in params { p.zero_grad() } }
+
+struct AdamW {
+    params: list
+    lr: float = 1.0e-3
+    beta1: float = 0.9
+    beta2: float = 0.999
+    eps: float = 1.0e-8
+    weight_decay: float = 0.01
+    clip: num? = nil
+    m: list = []
+    v: list = []
+    t: int = 0
+    last_grad_norm: float = 0.0
+    fn init(self) {
+        self.m = self.params.map(|p| _zeros_like(p))
+        self.v = self.params.map(|p| _zeros_like(p))
+    }
+    fn zero_grad(self) { zero_grad(self.params) }
+    # One update. Weight decay skips 1×N parameters (biases and norm gains), as is standard.
+    fn step(self) {
+        self.t += 1
+        self.last_grad_norm = grad_norm(self.params)
+        let scale = if self.clip != nil and self.last_grad_norm > self.clip { self.clip / self.last_grad_norm } else { 1.0 }
+        let bc1 = 1.0 - pow(self.beta1, self.t)
+        let bc2 = 1.0 - pow(self.beta2, self.t)
+        for i, p in enumerate(self.params) {
+            let g = p.grad().scale(scale)
+            self.m[i] = self.m[i].scale(self.beta1) + g.scale(1.0 - self.beta1)
+            self.v[i] = self.v[i].scale(self.beta2) + g.square().scale(1.0 - self.beta2)
+            let mh = self.m[i].scale(1.0 / bc1)
+            let vh = self.v[i].scale(1.0 / bc2)
+            let w = p.detach()
+            let upd = mh / (vh.sqrt() + self.eps)
+            if self.weight_decay > 0 and p.shape()[0] > 1 { upd = upd + w.scale(self.weight_decay) }
+            p.assign(w - upd.scale(self.lr))
+        }
+    }
+    fn set_lr(self, lr) { self.lr = lr }
+    # State for checkpoints: {"t", "m.<i>", "v.<i>"}.
+    fn state(self) {
+        let d = {}
+        for i in 0..len(self.params) { d[f"m.{i}"] = self.m[i]; d[f"v.{i}"] = self.v[i] }
+        d
+    }
+    fn load_state(self, d, t) {
+        for i in 0..len(self.params) { self.m[i] = d[f"m.{i}"]; self.v[i] = d[f"v.{i}"] }
+        self.t = t
+    }
+}
+
+# SGD with optional momentum, Nesterov momentum and (coupled) weight decay.
+struct SGD {
+    params: list
+    lr: float = 0.01
+    momentum: float = 0.0
+    nesterov: bool = false
+    weight_decay: float = 0.0
+    clip: num? = nil
+    buf: list = []
+    t: int = 0
+    last_grad_norm: float = 0.0
+    fn init(self) { self.buf = self.params.map(|p| _zeros_like(p)) }
+    fn zero_grad(self) { zero_grad(self.params) }
+    fn step(self) {
+        self.t += 1
+        self.last_grad_norm = grad_norm(self.params)
+        let scale = if self.clip != nil and self.last_grad_norm > self.clip { self.clip / self.last_grad_norm } else { 1.0 }
+        for i, p in enumerate(self.params) {
+            let w = p.detach()
+            let g = p.grad().scale(scale)
+            if self.weight_decay > 0 { g = g + w.scale(self.weight_decay) }
+            if self.momentum > 0 {
+                self.buf[i] = self.buf[i].scale(self.momentum) + g
+                g = if self.nesterov { g + self.buf[i].scale(self.momentum) } else { self.buf[i] }
+            }
+            p.assign(w - g.scale(self.lr))
+        }
+    }
+    fn set_lr(self, lr) { self.lr = lr }
+    fn state(self) {
+        let d = {}
+        for i in 0..len(self.params) { d[f"buf.{i}"] = self.buf[i] }
+        d
+    }
+    fn load_state(self, d, t) {
+        for i in 0..len(self.params) { self.buf[i] = d[f"buf.{i}"] }
+        self.t = t
+    }
+}
+
+# ---------------------------------------------------------------- schedules (step is 0-based)
+
+fn constant_lr(step, base) { base }
+
+# Linear warmup from 0 to base over `warmup` steps, then constant.
+fn warmup_lr(step, base, warmup) {
+    if warmup > 0 and step < warmup { base * float(step + 1) / float(warmup) } else { base }
+}
+
+# Linear warmup, then cosine decay to base·min_ratio at `total` steps.
+fn warmup_cosine_lr(step, base, warmup, total, min_ratio = 0.1) {
+    if warmup > 0 and step < warmup { return base * float(step + 1) / float(warmup) }
+    let span = max(1, total - warmup)
+    let p = min(1.0, float(step - warmup) / float(span))
+    let lo = base * min_ratio
+    lo + (base - lo) * 0.5 * (1.0 + cos(PI * p))
+}

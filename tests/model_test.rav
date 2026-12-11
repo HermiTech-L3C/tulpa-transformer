@@ -1,0 +1,88 @@
+import "../main" as tf
+
+fn max_diff(a, b) {
+    let x = a.tolist()
+    let y = b.tolist()
+    let m = 0.0
+    for i in 0..len(x) { for j in 0..len(x[i]) { m = max(m, abs(x[i][j] - y[i][j])) } }
+    m
+}
+
+fn kv_cache_matches_full(positions) {
+    nn::seed(3)
+    let m = tf.DecoderLM(vocab: 13, dim: 16, heads: 2, layers: 2, max_len: 16, positions: positions)
+    let ids = [1, 5, 2, 9, 4, 4, 7]
+    let full = m.forward(ids)
+    let caches = m.new_caches()
+    let rows = []
+    let first = m.forward(ids.slice(0, 3), caches, 0)
+    rows.extend(first.tolist())
+    for i in 3..len(ids) { rows.extend(m.forward([ids[i]], caches, i).tolist()) }
+    max_diff(full, nn::tensor(rows))
+}
+
+define_test!(kv_cache_learned_positions, { assert (kv_cache_matches_full("learned") < 1.0e-9) })
+define_test!(kv_cache_rope, { assert (kv_cache_matches_full("rope") < 1.0e-9) })
+define_test!(kv_cache_sinusoidal, { assert (kv_cache_matches_full("sinusoidal") < 1.0e-9) })
+
+define_test!(causal_model_ignores_the_future, {
+    nn::seed(4)
+    let m = tf.DecoderLM(vocab: 10, dim: 16, heads: 4, layers: 1, max_len: 8)
+    let a = m.forward([1, 2, 3, 4]).rows_slice(0, 2)
+    let b = m.forward([1, 2, 8, 9]).rows_slice(0, 2)
+    assert (max_diff(a, b) < 1.0e-12)
+})
+
+define_test!(attention_gradient_matches_finite_differences, {
+    nn::seed(5)
+    let m = tf.MultiHeadAttention(4, 2)
+    let x = tf.det(3, 4, 0.3, 1.0)
+    let loss = || m.forward(x, mask: tf.causal_mask(3)).square().sum()
+    let l = loss()
+    l.backward()
+    let g = m.q.w.grad().tolist()
+    let w = m.q.w.tolist()
+    let eps = 1.0e-6
+    for ij in [[0, 0], [1, 3], [3, 2]] {
+        let plus = w.map(|r| r.copy())
+        plus[ij[0]][ij[1]] += eps
+        let minus = w.map(|r| r.copy())
+        minus[ij[0]][ij[1]] -= eps
+        m.q.w.assign(nn::tensor(plus))
+        let lp = loss().item()
+        m.q.w.assign(nn::tensor(minus))
+        let lm = loss().item()
+        m.q.w.assign(nn::tensor(w))
+        let fd = (lp - lm) / (2 * eps)
+        assert (abs(fd - g[ij[0]][ij[1]]) < 1.0e-5 * max(1.0, abs(fd)))
+    }
+})
+
+define_test!(encoder_and_seq2seq_shapes_and_padding, {
+    nn::seed(6)
+    let enc = tf.Encoder(12, dim: 16, heads: 2, layers: 1, max_len: 16)
+    assert_eq!(enc.forward([1, 2, 3]).shape(), [3, 16])
+    let s = tf.Seq2Seq(12, 9, dim: 16, heads: 2, layers: 1, max_len: 16)
+    let pad = tf.padding_mask([false, false, true])
+    let a = s.forward([1, 2, 3], [0, 4, 5], pad)
+    let b = s.forward([1, 2, 7], [0, 4, 5], pad)       # the padded source token can't matter
+    assert_eq!(a.shape(), [3, 9])
+    assert (max_diff(a, b) < 1.0e-12)
+    assert (len(s.named()) == len(s.params()))
+})
+
+define_test!(swiglu_and_rmsnorm_models_build, {
+    let m = tf.DecoderLM(vocab: 7, dim: 8, heads: 2, layers: 1, max_len: 8, norm: "rmsnorm", activation: "swiglu", tie_embeddings: true)
+    assert_eq!(m.forward([1, 2]).shape(), [2, 7])
+    assert (len(m.named()) == len(m.params()))
+})
+
+define_test!(bad_configurations_fail_clearly, {
+    let msgs = []
+    for f in [|| tf.MultiHeadAttention(10, 3), || tf.DecoderLM(vocab: 5, positions: "absolute"),
+              || tf.FeedForward(8, 16, activation: "tanh"), || tf.one_hot([5], 5)] {
+        try { f() } catch e { msgs.push(e) }
+    }
+    assert_eq!(len(msgs), 4)
+    assert (msgs[0].contains("divisible"))
+})

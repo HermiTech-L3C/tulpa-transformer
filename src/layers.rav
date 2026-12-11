@@ -1,0 +1,280 @@
+# Layers. Each has forward(...), params() (a list of tensors) and named(prefix) (name -> tensor,
+# used for checkpoints and safetensors).
+
+from "ops" import softmax, one_hot, gelu, silu, combine, has, none
+
+# A fresh parameter (requires_grad) from initial values.
+fn _init(rows, cols, std) { nn::randn(rows, cols).scale(std).param() }
+
+fn _param(t) { t.param() }
+
+struct Linear {
+    d_in: int
+    d_out: int
+    bias: bool = true
+    std: num? = nil
+    w: any = nil
+    b: any = nil
+    fn init(self) {
+        let s = if has(self.std) { self.std } else { 1.0 / sqrt(float(self.d_in)) }
+        self.w = _init(self.d_in, self.d_out, s)
+        if self.bias { self.b = _param(nn::zeros(1, self.d_out)) }
+    }
+    fn forward(self, x) {
+        let y = x.matmul(self.w)
+        if has(self.b) { y + self.b } else { y }
+    }
+    fn params(self) { if has(self.b) { [self.w, self.b] } else { [self.w] } }
+    fn named(self, p) {
+        let d = {f"{p}.weight": self.w}
+        if has(self.b) { d[f"{p}.bias"] = self.b }
+        d
+    }
+}
+
+# Token embedding table, V×D. forward(ids) = one_hot(ids) · W, so gradients flow to the rows used.
+struct Embedding {
+    vocab: int
+    dim: int
+    w: any = nil
+    fn init(self) { self.w = _init(self.vocab, self.dim, 0.02) }
+    fn forward(self, ids) { one_hot(ids, self.vocab).matmul(self.w) }
+    fn params(self) { [self.w] }
+    fn named(self, p) { {f"{p}.weight": self.w} }
+}
+
+struct LayerNorm {
+    dim: int
+    eps: float = 1.0e-5
+    gamma: any = nil
+    beta: any = nil
+    fn init(self) {
+        self.gamma = _param(nn::ones(1, self.dim))
+        self.beta = _param(nn::zeros(1, self.dim))
+    }
+    fn forward(self, x) {
+        let mu = x.mean(1)
+        let xc = x - mu
+        let var = xc.square().mean(1)
+        xc / (var + self.eps).sqrt() * self.gamma + self.beta
+    }
+    fn params(self) { [self.gamma, self.beta] }
+    fn named(self, p) { {f"{p}.weight": self.gamma, f"{p}.bias": self.beta} }
+}
+
+struct RMSNorm {
+    dim: int
+    eps: float = 1.0e-6
+    gamma: any = nil
+    fn init(self) { self.gamma = _param(nn::ones(1, self.dim)) }
+    fn forward(self, x) { x / (x.square().mean(1) + self.eps).sqrt() * self.gamma }
+    fn params(self) { [self.gamma] }
+    fn named(self, p) { {f"{p}.weight": self.gamma} }
+}
+
+# Position-wise feed-forward: Linear → GELU → Linear, or SwiGLU (activation: "swiglu").
+struct FeedForward {
+    dim: int
+    hidden: int
+    activation: str = "gelu"
+    up: any = nil
+    gate: any = nil
+    down: any = nil
+    fn init(self) {
+        if not (self.activation in ["gelu", "relu", "silu", "swiglu"]) {
+            error(f"FeedForward.activation: gelu, relu, silu or swiglu; got {self.activation}")
+        }
+        self.up = Linear(self.dim, self.hidden)
+        if self.activation == "swiglu" { self.gate = Linear(self.dim, self.hidden, bias: false) }
+        self.down = Linear(self.hidden, self.dim)
+    }
+    fn forward(self, x) {
+        let h = self.up.forward(x)
+        let a = match self.activation {
+            "gelu" => gelu(h),
+            "relu" => h.relu(),
+            "silu" => silu(h),
+            "swiglu" => silu(self.gate.forward(x)) * h,
+        }
+        self.down.forward(a)
+    }
+    fn params(self) {
+        let ps = self.up.params() + self.down.params()
+        if has(self.gate) { ps = ps + self.gate.params() }
+        ps
+    }
+    fn named(self, p) {
+        let d = self.up.named(f"{p}.up")
+        d.update(self.down.named(f"{p}.down"))
+        if has(self.gate) { d.update(self.gate.named(f"{p}.gate")) }
+        d
+    }
+}
+
+# ---------------------------------------------------------------- positional encodings
+
+# Fixed sinusoidal encodings (Vaswani et al.): PE[pos, 2i] = sin(pos / 10000^(2i/D)), PE[pos, 2i+1] = cos(…).
+struct SinusoidalPE {
+    dim: int
+    max_len: int = 2048
+    table: any = nil
+    fn init(self) {
+        let rows = []
+        for pos in 0..self.max_len {
+            let r = []
+            for i in 0..self.dim {
+                let k = float(i - i % 2)
+                let angle = float(pos) / pow(10000.0, k / float(self.dim))
+                r.push(if i % 2 == 0 { sin(angle) } else { cos(angle) })
+            }
+            rows.push(r)
+        }
+        self.table = nn::tensor(rows)
+    }
+    fn at(self, offset, t) { self.table.rows_slice(offset, offset + t) }
+    fn forward(self, x, offset = 0) { x + self.at(offset, x.shape()[0]) }
+    fn params(self) { [] }
+    fn named(self, p) { {} }
+}
+
+# Learned absolute position embeddings, max_len×D.
+struct LearnedPE {
+    dim: int
+    max_len: int = 512
+    w: any = nil
+    fn init(self) { self.w = _init(self.max_len, self.dim, 0.02) }
+    fn forward(self, x, offset = 0) {
+        let t = x.shape()[0]
+        if offset + t > self.max_len { error(f"LearnedPE: position {offset + t} is past max_len {self.max_len}") }
+        x + self.w.rows_slice(offset, offset + t)
+    }
+    fn params(self) { [self.w] }
+    fn named(self, p) { {f"{p}.weight": self.w} }
+}
+
+# Rotary position embeddings (Su et al.), applied to queries and keys inside attention.
+# Pairs (2i, 2i+1) rotate by pos · base^(-2i/d). x·cos + (x·R)·sin, R a fixed pair-swap matrix.
+struct RoPE {
+    dim: int
+    max_len: int = 2048
+    base: float = 10000.0
+    cos_t: any = nil
+    sin_t: any = nil
+    rot: any = nil
+    fn init(self) {
+        if self.dim % 2 != 0 { error(f"RoPE needs an even head dimension, got {self.dim}") }
+        let cs = []
+        let ss = []
+        for pos in 0..self.max_len {
+            let c = []
+            let s = []
+            for i in 0..self.dim {
+                let theta = float(pos) * pow(self.base, -float(i - i % 2) / float(self.dim))
+                c.push(cos(theta))
+                s.push(sin(theta))
+            }
+            cs.push(c)
+            ss.push(s)
+        }
+        self.cos_t = nn::tensor(cs)
+        self.sin_t = nn::tensor(ss)
+        # (x0, x1) · R = (-x1, x0)
+        let r = []
+        for i in 0..self.dim {
+            let row = [0.0; self.dim]
+            if i % 2 == 0 { row[i + 1] = 1.0 } else { row[i - 1] = -1.0 }
+            r.push(row)
+        }
+        self.rot = nn::tensor(r)
+    }
+    fn apply(self, x, offset = 0) {
+        let t = x.shape()[0]
+        x * self.cos_t.rows_slice(offset, offset + t) + x.matmul(self.rot) * self.sin_t.rows_slice(offset, offset + t)
+    }
+}
+
+# ---------------------------------------------------------------- attention
+
+# Multi-head attention. forward(x, memory = nil, mask = nil, cache = nil, offset = 0):
+#   * self-attention when memory is nil, cross-attention otherwise (keys/values from memory);
+#   * mask is an additive T×S (or 1×S) tensor (ops.causal_mask, ops.padding_mask);
+#   * cache (a dict from new_cache()) keeps keys and values between calls for incremental decoding;
+#   * offset is the absolute position of x's first row (for RoPE).
+struct MultiHeadAttention {
+    dim: int
+    heads: int
+    rope: bool = false
+    max_len: int = 2048
+    q: any = nil
+    k: any = nil
+    v: any = nil
+    o: any = nil
+    rot: any = nil
+    last_weights: list = []
+    keep_weights: bool = false
+    fn init(self) {
+        if self.dim % self.heads != 0 { error(f"dim {self.dim} isn't divisible by heads {self.heads}") }
+        self.q = Linear(self.dim, self.dim)
+        self.k = Linear(self.dim, self.dim)
+        self.v = Linear(self.dim, self.dim)
+        self.o = Linear(self.dim, self.dim)
+        if self.rope { self.rot = RoPE(self.dim / self.heads, max_len: self.max_len) }
+    }
+    fn head_dim(self) { self.dim / self.heads }
+    fn forward(self, x, memory = nil, mask = nil, cache = nil, offset = 0) {
+        let dh = self.head_dim()
+        let scale = 1.0 / sqrt(float(dh))
+        let src = if has(memory) { memory } else { x }
+        let qa = self.q.forward(x)
+        let ka = nil
+        let va = nil
+        let cross_cached = has(memory) and has(cache) and has(cache.get("k"))
+        if not cross_cached {
+            ka = self.k.forward(src)
+            va = self.v.forward(src)
+        }
+        # keys already cached (their absolute positions come first)
+        let past = if has(cache) and has(cache.get("k")) and has(cache.k[0]) { cache.k[0].shape()[0] } else { 0 }
+        let outs = []
+        self.last_weights = []
+        for h in 0..self.heads {
+            let qh = qa.cols_slice(h * dh, (h + 1) * dh)
+            let kh = nil
+            let vh = nil
+            if cross_cached {
+                kh = cache.k[h]
+                vh = cache.v[h]
+            } else {
+                kh = ka.cols_slice(h * dh, (h + 1) * dh)
+                vh = va.cols_slice(h * dh, (h + 1) * dh)
+                if has(self.rot) and none(memory) {
+                    kh = self.rot.apply(kh, past)
+                }
+                if has(cache) {
+                    if none(cache.get("k")) { cache["k"] = [nil; self.heads]; cache["v"] = [nil; self.heads] }
+                    if none(memory) and has(cache.k[h]) {
+                        kh = nn::cat([cache.k[h], kh], 0)
+                        vh = nn::cat([cache.v[h], vh], 0)
+                    }
+                    cache.k[h] = kh
+                    cache.v[h] = vh
+                }
+            }
+            if has(self.rot) { qh = self.rot.apply(qh, offset) }
+            let scores = qh.matmul(kh.t()).scale(scale)
+            let w = softmax(scores, mask)
+            if self.keep_weights { self.last_weights.push(w) }
+            outs.push(w.matmul(vh))
+        }
+        let cat = if len(outs) == 1 { outs[0] } else { nn::cat(outs, 1) }
+        self.o.forward(cat)
+    }
+    fn params(self) { self.q.params() + self.k.params() + self.v.params() + self.o.params() }
+    fn named(self, p) {
+        let d = self.q.named(f"{p}.q")
+        for pair in [["k", self.k], ["v", self.v], ["o", self.o]] { d.update(pair[1].named(f"{p}.{pair[0]}")) }
+        d
+    }
+}
+
+fn new_cache() { {} }

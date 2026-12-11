@@ -1,0 +1,16 @@
+{
+  "name": "tulpa-transformer",
+  "version": "0.1.0",
+  "kind": "library",
+  "description": "Transformer building blocks, training and inference in Tulpa: attention with causal/padding masks, RoPE, LayerNorm/RMSNorm, encoder/decoder stacks, AdamW, LR schedules, KV-cache sampling, safetensors and GGUF.",
+  "license": "Apache-2.0",
+  "entry": "main.rav",
+  "tulpa": ">=3.6",
+  "platforms": ["desktop", "android", "ios"],
+  "capabilities": ["fs"],
+  "keywords": ["transformer", "attention", "llm", "ml", "neural-network", "safetensors", "gguf", "autodiff"],
+  "category": "ml",
+  "authors": ["LoQiseaking69"],
+  "repository": "https://github.com/LoQiseaking69/tulpa-transformer",
+  "dependencies": {}
+}

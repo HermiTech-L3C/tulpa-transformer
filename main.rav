@@ -1,0 +1,21 @@
+# tulpa-transformer: transformer building blocks, training and inference in Tulpa, on nn::
+# (Tulpa's built-in tensors with reverse-mode autodiff).
+#
+#   import "tulpa-transformer" as tf
+#   let tok = tf.CharTokenizer.fit(text)
+#   let model = tf.DecoderLM(vocab: tok.vocab_size(), dim: 64, heads: 4, layers: 2, max_len: 64)
+#   let opt = tf.AdamW(model.params(), lr: 3e-3, clip: 1.0)
+#   tf.train_step(model, opt, tf.batches(tok.encode(text), 32, 8))
+#   print(tok.decode(tf.generate(model, tok.encode("Th"), max_new: 100, top_k: 10)))
+
+from "src/ops" import softmax, log_softmax, cross_entropy, one_hot, gelu, silu, causal_mask, padding_mask, combine, row_max, det, has, none, NEG_INF
+from "src/layers" import Linear, Embedding, LayerNorm, RMSNorm, FeedForward, MultiHeadAttention, SinusoidalPE, LearnedPE, RoPE, new_cache
+from "src/blocks" import EncoderBlock, DecoderBlock, Encoder, DecoderLM, Seq2Seq, new_block_cache
+from "src/optim" import AdamW, SGD, grad_norm, clip_scale, zero_grad, constant_lr, warmup_lr, warmup_cosine_lr
+from "src/tokenizer" import Tokenizer, CharTokenizer
+from "src/sample" import pick, generate
+from "src/train" import batches, batch_loss, train_step, evaluate, save_checkpoint, load_checkpoint
+import "src/safetensors" as safetensors
+import "src/gguf" as gguf
+
+const VERSION = "0.1.0"

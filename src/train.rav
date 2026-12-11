@@ -1,0 +1,68 @@
+# Training helpers: batches from a token stream, one training step, evaluation and checkpoints.
+
+from "ops" import cross_entropy
+import "safetensors" as st
+
+# `batch` random windows of length block+1 from a token list: [[inputs, targets], ...].
+fn batches(tokens, block, batch) {
+    if len(tokens) < block + 2 { error(f"need more than {block + 1} tokens for block size {block}") }
+    let out = []
+    for b in 0..batch {
+        let i = int(nn::uniform() * float(len(tokens) - block - 1))
+        out.push([tokens.slice(i, i + block), tokens.slice(i + 1, i + block + 1)])
+    }
+    out
+}
+
+# Mean next-token loss over a batch (keeps the graph for backward).
+fn batch_loss(model, batch) {
+    let total = nil
+    for pair in batch {
+        let l = cross_entropy(model.forward(pair[0]), pair[1])
+        total = if type(total) == "nil" { l } else { total + l }
+    }
+    total.scale(1.0 / len(batch))
+}
+
+# One optimizer step: zero grads, forward, backward, (clipped) update. Returns the loss value.
+fn train_step(model, opt, batch, lr = nil) {
+    if lr != nil { opt.set_lr(lr) }
+    opt.zero_grad()
+    let loss = batch_loss(model, batch)
+    loss.backward()
+    opt.step()
+    loss.item()
+}
+
+# Mean loss over fixed windows of `tokens` without updating anything.
+fn evaluate(model, tokens, block, windows = 8) {
+    let total = 0.0
+    let n = 0
+    let stride = max(1, (len(tokens) - block - 1) / windows)
+    let i = 0
+    while i + block + 1 <= len(tokens) and n < windows {
+        total += cross_entropy(model.forward(tokens.slice(i, i + block)), tokens.slice(i + 1, i + block + 1)).item()
+        n += 1
+        i += stride
+    }
+    total / max(1, n)
+}
+
+# Checkpoint = <dir>/model.safetensors + <dir>/optimizer.safetensors + <dir>/state.json
+fn save_checkpoint(dir, model, opt, step, extra = nil) {
+    os::mkdir(dir)
+    st.save(f"{dir}/model.safetensors", model.named(), {"format": "tulpa-transformer", "step": step})
+    st.save(f"{dir}/optimizer.safetensors", opt.state())
+    let state = {"step": step, "opt_t": opt.t, "lr": opt.lr, "config": model.config()}
+    if extra != nil { state["extra"] = extra }
+    json::save(f"{dir}/state.json", state)
+    dir
+}
+
+# Restores weights and optimizer state; returns the saved state dict (step, config, extra).
+fn load_checkpoint(dir, model, opt = nil) {
+    st.load_into(model.named(), st.load(f"{dir}/model.safetensors"))
+    let state = json::load(f"{dir}/state.json")
+    if opt != nil { opt.load_state(st.load(f"{dir}/optimizer.safetensors"), state.opt_t) }
+    state
+}
