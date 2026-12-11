@@ -11,6 +11,6 @@
   "keywords": ["transformer", "attention", "llm", "ml", "neural-network", "safetensors", "gguf", "autodiff"],
   "category": "ml",
   "authors": ["LoQiseaking69"],
-  "repository": "https://github.com/LoQiseaking69/tulpa-transformer",
+  "repository": "https://github.com/HermiTech-L3C/tulpa-transformer",
   "dependencies": {}
 }
